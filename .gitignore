@@ -221,3 +221,10 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+venv/
+__pycache__/
+logs/
+.pytest_cache/
+.ruff_cache/
+bottomside/admin_server.json

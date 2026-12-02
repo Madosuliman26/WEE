@@ -1,0 +1,987 @@
+﻿=== FILE: D:\ROV\WEE code\WEE\pyproject.toml ===
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gcs"
+version = "0.1.0"
+requires-python = ">=3.10"
+dependencies = ["pyglet", "pynput"]
+
+[project.optional-dependencies]
+dev = ["pytest", "ruff"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 100
+
+=== FILE: D:\ROV\WEE code\WEE\config\profiles.json ===
+{
+  "default_profile": "keyboard_default",
+  "controller_map": {
+    "Wireless Controller": "pilot_ps4"
+  },
+  "profiles": {
+    "pilot_ps4": {
+      "buttons": {
+        "cross": "claw_toggle",
+        "circle": "lights",
+        "l1": "camera_up",
+        "r1": "camera_down"
+      },
+      "axes": {
+        "righty": "surge",
+        "rightx": "yaw",
+        "lefty": "heave"
+      },
+      "invert": ["righty"],
+      "keys": {
+        "w": "surge_forward",
+        "s": "surge_back"
+      }
+    },
+    "keyboard_default": {
+      "keys": {
+        "w": "surge_forward",
+        "s": "surge_back",
+        "a": "yaw_left",
+        "d": "yaw_right"
+      }
+    }
+  }
+}
+
+=== FILE: D:\ROV\WEE code\WEE\config\settings.json ===
+{
+  "input": {
+    "rate_hz": 50,
+    "default_deadzone": 0.5
+  },
+  "logging": {
+    "level": "INFO",
+    "file": "logs/gcs.log",
+    "max_bytes": 1000000,
+    "backup_count": 3
+  },
+  "bus": {
+    "queue_size": 1000
+  }
+}
+
+=== FILE: D:\ROV\WEE code\WEE\src\gcs\main.py ===
+import logging
+import signal
+import threading
+from gcs.core.events import ProfileChanged       # add to the existing events import
+from gcs.input.profiles import ProfileManager
+from gcs.core.config import ConfigManager
+from gcs.core.event_bus import EventBus
+from gcs.core.events import (
+    AxesChanged,
+    ButtonPressed,
+    ButtonReleased,
+    ControllerConnected,
+    ControllerDisconnected,
+    KeyDown,
+    KeyUp,
+)
+from gcs.core.logging_setup import setup_logging
+from gcs.input.controller import ControllerInput
+from gcs.input.keyboard import KeyboardInput
+from gcs.input.service import InputService
+
+log = logging.getLogger(__name__)
+
+
+def on_profile_changed(event):
+    log.info("profile is now %s (%s)", event.profile, event.reason)
+
+
+def on_controller_connected(event):
+    log.info("controller connected: %s", event.name)
+
+
+def on_controller_disconnected(event):
+    log.warning("controller disconnected: %s", event.name)
+
+
+def on_button_pressed(event):
+    log.info("button %s is pressed", event.button)
+
+
+def on_button_released(event):
+    log.info("button %s is released", event.button)
+
+
+def on_key_down(event):
+    log.info("key %s is down", event.key)
+
+
+def on_key_up(event):
+    log.info("key %s is up", event.key)
+
+
+def on_axes_changed(event):
+    if not event.axes:
+        log.info("axes: no controller")
+        return
+    active = {name: value for name, value in event.axes.items() if value != 0}
+    log.info("axes: %s", active if active else "centered")
+
+
+def main():
+    config = ConfigManager("config/settings.json")
+    config.load()
+    setup_logging(
+        level=config.get("logging.level", "INFO"),
+        log_file=config.get("logging.file", "logs/gcs.log"),
+        max_bytes=config.get("logging.max_bytes", 1_000_000),
+        backup_count=config.get("logging.backup_count", 3),
+    )
+    log.info("starting")
+
+    stop_event = threading.Event()
+    signal.signal(signal.SIGINT, lambda signum, frame: stop_event.set())
+
+    bus = EventBus(queue_size=config.get("bus.queue_size", 1000))
+    bus.subscribe(ControllerConnected, on_controller_connected)
+    bus.subscribe(ControllerDisconnected, on_controller_disconnected)
+    bus.subscribe(ButtonPressed, on_button_pressed)
+    bus.subscribe(ButtonReleased, on_button_released)
+    bus.subscribe(KeyDown, on_key_down)
+    bus.subscribe(KeyUp, on_key_up)
+    bus.subscribe(AxesChanged, on_axes_changed)
+    bus.start()
+    profiles = ProfileManager("config/profiles.json", bus)
+    profiles.load()
+    bus.subscribe(ProfileChanged, on_profile_changed)
+
+    devices = [
+        ControllerInput(deadzone=config.get("input.default_deadzone", 0.5)),
+        KeyboardInput(),
+    ]
+    service = InputService(devices, bus, rate_hz=config.get("input.rate_hz", 50))
+    service.start()
+
+    log.info("running - press Ctrl+C to stop")
+    try:
+        while not stop_event.is_set():
+            profiles.check_for_changes()
+            stop_event.wait(0.5)
+    finally:
+        log.info("shutting down")
+        service.stop()
+        for device in devices:
+            device.close()
+        bus.stop()
+        log.info("stopped")
+
+    
+
+
+if __name__ == "__main__":
+    main()
+
+=== FILE: D:\ROV\WEE code\WEE\src\gcs\__init__.py ===
+
+=== FILE: D:\ROV\WEE code\WEE\src\gcs\core\config.py ===
+import json
+import logging
+import threading
+from pathlib import Path
+
+log = logging.getLogger(__name__)
+
+
+class ConfigManager:
+    def __init__(self, path):
+        self._path = Path(path)
+        self._data = {}
+        self._lock = threading.Lock()
+
+    def reload(self):
+        self.load()
+
+    def load(self):
+        try:
+            with open(self._path) as f:
+                new_data = json.load(f)
+        except FileNotFoundError:
+            log.warning("config file not found: %s", self._path)
+            return
+        except json.JSONDecodeError:
+            log.error("config file is not valid JSON: %s", self._path)
+            return
+        with self._lock:
+            self._data = new_data
+        log.info("config loaded from %s", self._path)
+
+
+    def get(self, key, default=None):
+        with self._lock:
+            value = self._data
+        for part in key.split("."):
+            if isinstance(value, dict) and part in value:
+                value = value[part]
+            else:
+                return default
+        return value
+
+=== FILE: D:\ROV\WEE code\WEE\src\gcs\core\event_bus.py ===
+import logging
+import queue
+import threading
+
+log = logging.getLogger(__name__)
+
+class EventBus:
+    def __init__(self,queue_size=1000):
+        self.subscribers={}
+        self._queue = queue.Queue(maxsize=queue_size)
+        self._stop = threading.Event()
+        self._thread = None
+        self._lock = threading.Lock()
+
+    def subscribe(self, event_type, callback):
+        with self._lock:
+            self.subscribers.setdefault(event_type, []).append(callback)
+
+    def unsubscribe(self, event_type, callback):
+        with self._lock:
+            callbacks = self.subscribers.get(event_type, [])
+            if callback in callbacks:
+                callbacks.remove(callback)
+
+    def publish(self, event):
+        try:
+            self._queue.put_nowait(event)
+        except queue.Full:
+            log.warning("bus queue full, dropped event %s", type(event).__name__)
+
+    def start(self):
+        self._thread = threading.Thread(target=self._run, name="bus", daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2)
+
+    def _run(self):
+        while not self._stop.is_set():
+            try:
+                event = self._queue.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            with self._lock:
+                callbacks = list(self.subscribers.get(type(event), []))
+            for callback in callbacks:
+                try:
+                    callback(event)
+                except Exception:
+                    log.exception("subscriber failed for %s", type(event).__name__)
+                    
+
+=== FILE: D:\ROV\WEE code\WEE\src\gcs\core\logging_setup.py ===
+import logging
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+
+
+def setup_logging(level="INFO", log_file="logs/gcs.log", max_bytes=1_000_000, backup_count=3):
+    root = logging.getLogger()
+    root.setLevel(level)
+
+    # if called twice, remove our old handlers first so lines are not printed twice
+    for handler in list(root.handlers):
+        if getattr(handler, "_gcs", False):
+            root.removeHandler(handler)
+            handler.close()
+
+    Path(log_file).parent.mkdir(parents=True, exist_ok=True)
+
+    formatter = logging.Formatter(
+        "%(asctime)s %(levelname)-8s [%(threadName)s] %(name)s: %(message)s"
+    )
+
+    file_handler = RotatingFileHandler(
+        log_file, maxBytes=max_bytes, backupCount=backup_count, encoding="utf-8"
+    )
+    console_handler = logging.StreamHandler()
+
+    for handler in (file_handler, console_handler):
+        handler.setFormatter(formatter)
+        handler._gcs = True
+        root.addHandler(handler)
+
+
+if __name__ == "__main__":
+    setup_logging(level="DEBUG")
+    log = logging.getLogger("demo")
+    log.debug("debug message")
+    log.info("info message")
+    log.warning("warning message")
+    log.error("error message")
+
+=== FILE: D:\ROV\WEE code\WEE\src\gcs\core\__init__.py ===
+
+=== FILE: D:\ROV\WEE code\WEE\src\gcs\core\events\controller.py ===
+class ControllerConnected:
+    def __init__(self, name):
+        self.name = name
+
+    def __repr__(self):
+        return f"ControllerConnected(name={self.name})"
+
+
+class ControllerDisconnected:
+    def __init__(self, name):
+        self.name = name
+
+    def __repr__(self):
+        return f"ControllerDisconnected(name={self.name})"
+
+
+class AxesChanged:
+    def __init__(self, axes):
+        self.axes = axes
+
+
+class ButtonPressed:
+    def __init__(self, button):
+        self.button = button
+    def __repr__(self):
+        return f"Button Pressed (button={self.button})"
+
+
+class ButtonReleased:
+    def __init__(self,button):
+        self.button=button
+    def __repr__(self):
+        return f"Button Released (button={self.button})"
+
+
+class HatChanged:
+    def __init__(self, hat, x, y):
+        self.hat = hat
+        self.x = x
+        self.y = y
+
+=== FILE: D:\ROV\WEE code\WEE\src\gcs\core\events\keyboard.py ===
+class KeyDown:
+    def __init__(self,key):
+        self.key=key
+
+
+class KeyUp:
+    def __init__(self,key):
+        self.key=key
+
+=== FILE: D:\ROV\WEE code\WEE\src\gcs\core\events\system.py ===
+class Shutdown:
+    pass
+
+
+class ProfileChanged:
+    def __init__(self, profile, reason):
+        self.profile = profile
+        self.reason = reason     # "auto", "manual" or "file_edit"
+
+
+class ConfigReloaded:
+    def __init__(self, changed_keys):
+        self.changed_keys = changed_keys
+
+=== FILE: D:\ROV\WEE code\WEE\src\gcs\core\events\__init__.py ===
+from gcs.core.events.controller import (
+    AxesChanged,
+    ButtonPressed,
+    ButtonReleased,
+    ControllerConnected,
+    ControllerDisconnected,
+    HatChanged,
+)
+from gcs.core.events.keyboard import KeyDown, KeyUp
+from gcs.core.events.system import ConfigReloaded, ProfileChanged, Shutdown
+
+__all__ = [
+    "AxesChanged",
+    "ButtonPressed",
+    "ButtonReleased",
+    "ConfigReloaded",
+    "ControllerConnected",
+    "ControllerDisconnected",
+    "HatChanged",
+    "KeyDown",
+    "KeyUp",
+    "ProfileChanged",
+    "Shutdown",
+]
+
+=== FILE: D:\ROV\WEE code\WEE\src\gcs\input\base.py ===
+from abc import ABC, abstractmethod
+
+
+class InputDevice(ABC):
+    """Anything that can be read every tick: a controller, a keyboard."""
+
+    @property
+    @abstractmethod
+    def name(self):
+        """A short label for logs, e.g. 'controller' or 'keyboard'."""
+
+    @abstractmethod
+    def poll(self):
+        """Return the current state as a dict, or None if nothing is available."""
+
+    @abstractmethod
+    def close(self):
+        """Release the device. Called once at shutdown."""
+
+=== FILE: D:\ROV\WEE code\WEE\src\gcs\input\controller.py ===
+import logging
+import time
+
+import pyglet
+from pyglet.input.base import Joystick
+from pyglet.libs.win32 import dinput
+
+from gcs.input.base import InputDevice
+from gcs.input.labels import GENERIC_TABLE, table_for
+
+log = logging.getLogger(__name__)
+
+RESCAN_SECONDS = 1.0
+GAMEPAD_TYPES = (
+    dinput.DI8DEVTYPE_JOYSTICK,
+    dinput.DI8DEVTYPE_1STPERSON,
+    dinput.DI8DEVTYPE_GAMEPAD,
+    dinput.DI8DEVTYPE_SUPPLEMENTAL,
+)
+
+
+def axis_to_direction(value, deadzone):
+    """Turn an analogue axis into -1, 0 or 1. Inside the dead-zone it is 0."""
+    if not 0 <= deadzone < 1:
+        raise ValueError("deadzone must be at least 0 and less than 1")
+    if value > deadzone:
+        return 1
+    if value < -deadzone:
+        return -1
+    return 0
+
+
+class ControllerInput(InputDevice):
+    def __init__(self, deadzone=0.5):
+        self._deadzone = deadzone
+        self._joystick = None
+        self._device_name = None
+        self._table = GENERIC_TABLE
+        self._last_scan = 0.0
+        self._loop = pyglet.app.platform_event_loop
+        self._loop.start()
+        self._scan(force=True)
+
+    @property
+    def name(self):
+        return "controller"
+
+    @property
+    def connected(self):
+        return self._joystick is not None
+
+    @property
+    def controller_name(self):
+        return self._device_name
+
+    @staticmethod
+    def _attached_gamepads():
+        """A fresh list of the gamepads/joysticks attached right now."""
+        return [
+            device
+            for device in pyglet.input.get_devices()
+            if getattr(device, "_type", None) in GAMEPAD_TYPES
+        ]
+
+    def _scan(self, force=False):
+        now = time.monotonic()
+        if not force and now - self._last_scan < RESCAN_SECONDS:
+            return
+        self._last_scan = now
+        try:
+            gamepads = self._attached_gamepads()
+        except Exception:
+            log.exception("scanning for controllers failed")
+            return
+        log.debug("attached controllers: %s", [device.name for device in gamepads])
+
+        if self._joystick is not None:
+            if self._device_name not in [device.name for device in gamepads]:
+                self._disconnect("it is no longer attached")
+        elif gamepads:
+            self._connect(Joystick(gamepads[0]))
+
+    def _connect(self, joystick):
+        try:
+            joystick.open()
+        except Exception:
+            log.exception("could not open controller %s", joystick.device.name)
+            return
+        self._joystick = joystick
+        self._device_name = joystick.device.name
+        self._table = table_for(self._device_name)
+        log.info("controller connected: %s", self._device_name)
+
+    def _disconnect(self, reason):
+        log.warning("controller disconnected: %s (%s)", self._device_name, reason)
+        try:
+            self._joystick.close()
+        except Exception:
+            log.debug("closing the old controller failed", exc_info=True)
+        self._joystick = None
+        self._device_name = None
+
+    def poll(self):
+        pyglet.clock.tick()
+        self._loop.step(0.001)
+        self._scan()
+        if self._joystick is None:
+            return None
+        try:
+            return self._read()
+        except Exception:
+            log.exception("reading the controller failed")
+            self._disconnect("reading it raised an error")
+            return None
+
+    def _read(self):
+        joystick = self._joystick
+        button_names = self._table["buttons"]
+        pressed = [
+            button_names.get(index, f"button{index}")
+            for index, down in enumerate(joystick.buttons)
+            if down
+        ]
+        if joystick.hat_y > 0:
+            pressed.append("dpup")
+        elif joystick.hat_y < 0:
+            pressed.append("dpdown")
+        if joystick.hat_x < 0:
+            pressed.append("dpleft")
+        elif joystick.hat_x > 0:
+            pressed.append("dpright")
+
+        axes = {
+            stick: axis_to_direction(getattr(joystick, axis), self._deadzone)
+            for stick, axis in self._table["axes"].items()
+        }
+        return {"buttons": pressed, "axes": axes}
+
+    def close(self):
+        if self._joystick is not None:
+            self._disconnect("shutting down")
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
+    controller = ControllerInput(deadzone=0.5)
+    print("press buttons, unplug and replug the pad (40 seconds)")
+    for _ in range(400):
+        print(controller.poll(), "          ", end="\r")
+        time.sleep(0.1)
+    print()
+    controller.close()
+
+=== FILE: D:\ROV\WEE code\WEE\src\gcs\input\keyboard.py ===
+import logging
+import threading
+
+from pynput import keyboard
+
+from gcs.input.base import InputDevice
+
+log = logging.getLogger(__name__)
+
+
+def key_name(key):
+    """Turn a pynput key into a plain lowercase string like 'w' or 'space'."""
+    char = getattr(key, "char", None)
+    if char is not None:
+        return char.lower()
+    name = getattr(key, "name", None)
+    if name is not None:
+        return name
+    return str(key)
+
+
+class KeyboardInput(InputDevice):
+    def __init__(self):
+        self._pressed = set()
+        self._lock = threading.Lock()
+        self._listener = keyboard.Listener(
+            on_press=self._on_press,
+            on_release=self._on_release,
+        )
+        self._listener.start()
+        log.info("keyboard listener started")
+
+    @property
+    def name(self):
+        return "keyboard"
+
+    def _on_press(self, key):
+        with self._lock:
+            self._pressed.add(key_name(key))
+
+    def _on_release(self, key):
+        with self._lock:
+            self._pressed.discard(key_name(key))
+
+    def poll(self):
+        with self._lock:
+            keys = sorted(self._pressed)
+        return {"keys": keys}
+
+    def close(self):
+        self._listener.stop()
+        log.info("keyboard listener stopped")
+
+
+
+=== FILE: D:\ROV\WEE code\WEE\src\gcs\input\labels.py ===
+PS4_TABLE = {
+    "buttons": {
+        0: "square",
+        1: "cross",
+        2: "circle",
+        3: "triangle",
+        4: "l1",
+        5: "r1",
+        6: "l2",
+        7: "r2",
+        8: "share",
+        9: "options",
+        10: "l3",
+        11: "r3",
+        12: "ps",
+        13: "touchpad",
+    },
+    "axes": {"leftx": "x", "lefty": "y", "rightx": "z", "righty": "rz"},
+}
+
+GENERIC_TABLE = {
+    "buttons": {},
+    "axes": {"leftx": "x", "lefty": "y", "rightx": "rx", "righty": "ry"},
+}
+
+PLAYSTATION_WORDS = (
+    "ps3",
+    "ps4",
+    "ps5",
+    "dualshock",
+    "dualsense",
+    "playstation",
+    "wireless controller",
+)
+
+
+def table_for(controller_name):
+    """Pick the mapping table that matches the controller's model name."""
+    lowered = controller_name.lower()
+    if any(word in lowered for word in PLAYSTATION_WORDS):
+        return PS4_TABLE
+    return GENERIC_TABLE
+
+=== FILE: D:\ROV\WEE code\WEE\src\gcs\input\profiles.py ===
+import copy
+import json
+import logging
+import os
+import threading
+from pathlib import Path
+
+from gcs.core.events import ControllerConnected, ProfileChanged
+
+log = logging.getLogger(__name__)
+
+EMPTY_MAPPING = {"buttons": {}, "axes": {}, "keys": {}, "invert": []}
+
+
+class ProfileManager:
+    def __init__(self, path, bus=None):
+        self._path = Path(path)
+        self._bus = bus
+        self._lock = threading.Lock()
+        self._profiles = {}
+        self._controller_map = {}
+        self._default = None
+        self._active_name = None
+        self._active = EMPTY_MAPPING
+        self._mtime = None
+        if bus is not None:
+            bus.subscribe(ControllerConnected, self._on_controller_connected)
+
+    @property
+    def active_name(self):
+        return self._active_name
+
+    def _file_mtime(self):
+        try:
+            return self._path.stat().st_mtime
+        except OSError:
+            return None
+
+    def load(self, reason="load"):
+        self._mtime = self._file_mtime()
+        try:
+            with open(self._path, encoding="utf-8") as f:
+                data = json.load(f)
+        except FileNotFoundError:
+            log.warning("profiles file not found: %s", self._path)
+            return
+        except json.JSONDecodeError:
+            log.error("profiles file is not valid JSON, keeping the old profiles: %s", self._path)
+            return
+
+        profiles = data.get("profiles", {})
+        with self._lock:
+            self._profiles = profiles
+            self._controller_map = data.get("controller_map", {})
+            self._default = data.get("default_profile")
+
+        wanted = self._active_name if self._active_name in profiles else self._default
+        if wanted is not None:
+            self.set_active(wanted, reason=reason)
+        log.info("loaded %d profiles from %s", len(profiles), self._path)
+
+    def save(self):
+        """Write all profiles to the file. Returns True if it worked."""
+        with self._lock:
+            data = {
+                "default_profile": self._default,
+                "controller_map": dict(self._controller_map),
+                "profiles": copy.deepcopy(self._profiles),
+            }
+        temp = self._path.with_name(self._path.name + ".tmp")
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            with open(temp, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+            os.replace(temp, self._path)
+        except (OSError, TypeError, ValueError):
+            log.exception("could not save profiles to %s", self._path)
+            try:
+                temp.unlink()
+            except OSError:
+                pass
+            return False
+        self._mtime = self._file_mtime()
+        log.info("saved %d profiles to %s", len(data["profiles"]), self._path)
+        return True
+
+    def update_profile(self, name, mapping):
+        """Add or replace a profile in memory. Call save() to write it to the file."""
+        if not isinstance(mapping, dict):
+            raise ValueError("a profile mapping must be a dict")
+        with self._lock:
+            self._profiles[name] = copy.deepcopy(mapping)
+            is_active = name == self._active_name
+        if is_active:
+            self.set_active(name, reason="edited")
+
+    def check_for_changes(self):
+        """Reload the file if it was saved since the last load. Returns True if it did."""
+        mtime = self._file_mtime()
+        if mtime is None or mtime == self._mtime:
+            return False
+        log.info("profiles file changed, reloading")
+        self.load(reason="file_edit")
+        return True
+
+    def set_active(self, name, reason="manual"):
+        with self._lock:
+            profile = self._profiles.get(name)
+            if profile is None:
+                log.warning("unknown profile: %s", name)
+                return False
+            self._active = {**EMPTY_MAPPING, **profile}
+            self._active_name = name
+        log.info("active profile: %s (%s)", name, reason)
+        if self._bus is not None:
+                        self._bus.publish(ProfileChanged(name, reason))
+        return True
+
+    def get_mapping(self):
+        with self._lock:
+            return self._active
+
+    def profile_for_controller(self, controller_name):
+        with self._lock:
+            return self._controller_map.get(controller_name, self._default)
+
+    def _on_controller_connected(self, event):
+        name = self.profile_for_controller(event.name)
+        if name is None:
+            log.warning("no profile for controller %s", event.name)
+            return
+        self.set_active(name, reason="auto")
+
+
+if __name__ == "__main__":
+    import time
+
+    logging.basicConfig(level=logging.INFO)
+    profiles = ProfileManager("config/profiles.json")
+    profiles.load()
+    print("edit and save config/profiles.json now (20 seconds)")
+    for _ in range(40):
+        profiles.check_for_changes()
+        time.sleep(0.5)
+
+=== FILE: D:\ROV\WEE code\WEE\src\gcs\input\service.py ===
+import logging
+import threading
+import time
+
+from gcs.core.events import (
+    AxesChanged,
+    ButtonPressed,
+    ButtonReleased,
+    ControllerConnected,
+    ControllerDisconnected,
+    KeyDown,
+    KeyUp,
+)
+
+log = logging.getLogger(__name__)
+
+
+class InputService:
+    def __init__(self, devices, bus, rate_hz=50):
+        if rate_hz <= 0:
+            raise ValueError("rate_hz must be greater than 0")
+        self._devices = devices
+        self._bus = bus
+        self._rate_hz = rate_hz
+        self._period = 1.0 / rate_hz
+        self._stop = threading.Event()
+        self._thread = None
+        self._last_buttons = set()
+        self._last_axes = {}
+        self._last_keys = set()
+        self._controller_connected = False
+        self._controller_name = None
+
+    def start(self):
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, name="input", daemon=True)
+        self._thread.start()
+        log.info("input service started at %s Hz", self._rate_hz)
+
+    def stop(self):
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2)
+        log.info("input service stopped")
+
+    def _run(self):
+        next_tick = time.perf_counter()
+        while not self._stop.is_set():
+            self._tick()
+            next_tick += self._period
+            delay = next_tick - time.perf_counter()
+            if delay > 0:
+                self._stop.wait(delay)
+            else:
+                next_tick = time.perf_counter()
+
+    def _tick(self):
+        for device in self._devices:
+            try:
+                state = device.poll()
+            except Exception:
+                log.exception("polling %s failed", device.name)
+                continue
+            if device.name == "controller":
+                self._handle_controller(device, state)
+            elif device.name == "keyboard":
+                self._handle_keyboard(state)
+
+    def _handle_controller(self, device, state):
+        if state is not None and not self._controller_connected:
+            self._controller_connected = True
+            self._controller_name = getattr(device, "controller_name", None) or device.name
+            self._bus.publish(ControllerConnected(self._controller_name))
+        elif state is None and self._controller_connected:
+            self._controller_connected = False
+            self._bus.publish(ControllerDisconnected(self._controller_name))
+            self._controller_name = None
+
+        buttons = set(state["buttons"]) if state else set()
+        axes = state["axes"] if state else {}
+
+        for button in sorted(buttons - self._last_buttons):
+            self._bus.publish(ButtonPressed(button))
+        for button in sorted(self._last_buttons - buttons):
+            self._bus.publish(ButtonReleased(button))
+        if axes != self._last_axes:
+            self._bus.publish(AxesChanged(axes))
+
+        self._last_buttons = buttons
+        self._last_axes = axes
+
+    def _handle_keyboard(self, state):
+        keys = set(state["keys"]) if state else set()
+
+        for key in sorted(keys - self._last_keys):
+            self._bus.publish(KeyDown(key))
+        for key in sorted(self._last_keys - keys):
+            self._bus.publish(KeyUp(key))
+
+        self._last_keys = keys
+
+
+if __name__ == "__main__":
+    from gcs.core.event_bus import EventBus
+    from gcs.input.controller import ControllerInput
+    from gcs.input.keyboard import KeyboardInput
+
+    logging.basicConfig(level=logging.INFO)
+
+    bus = EventBus()
+    all_events = (
+        ControllerConnected,
+        ControllerDisconnected,
+        ButtonPressed,
+        ButtonReleased,
+        AxesChanged,
+        KeyDown,
+        KeyUp,
+    )
+    for event_type in all_events:
+        bus.subscribe(event_type, lambda event: print(type(event).__name__, vars(event)))
+    bus.start()
+
+    devices = [ControllerInput(deadzone=0.5), KeyboardInput()]
+    service = InputService(devices, bus, rate_hz=50)
+    service.start()
+
+    print("press keys and buttons, unplug and replug the pad - 30 seconds")
+    time.sleep(30)
+
+    service.stop()
+    for device in devices:
+        device.close()
+    bus.stop()
+
+=== FILE: D:\ROV\WEE code\WEE\src\gcs\input\__init__.py ===
+

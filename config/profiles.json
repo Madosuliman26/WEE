@@ -9,7 +9,12 @@
         "cross": "claw_toggle",
         "circle": "lights",
         "l1": "camera_up",
-        "r1": "camera_down"
+        "r1": "camera_down",
+        "options": "arm",
+        "share": "disarm",
+        "triangle": "mode_manual",
+        "square": "mode_stabilize",
+        "ps": "mode_depth_hold"
       },
       "axes": {
         "righty": "surge",
@@ -27,7 +32,14 @@
         "w": "surge_forward",
         "s": "surge_back",
         "a": "yaw_left",
-        "d": "yaw_right"
+        "d": "yaw_right",
+        "e": "heave_up",
+        "q": "heave_down",
+        "f9": "arm",
+        "f10": "disarm",
+        "f6": "mode_manual",
+        "f7": "mode_stabilize",
+        "f8": "mode_depth_hold"
       }
     }
   }

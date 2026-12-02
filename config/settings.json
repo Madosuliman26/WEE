@@ -11,5 +11,25 @@
   },
   "bus": {
     "queue_size": 1000
+  },
+  "vehicle": {
+    "enabled": true,
+    "connection": "udpin:0.0.0.0:14550",
+    "control_mode": "manual_control",
+    "control_rate_hz": 20,
+    "telemetry_rate_hz": 5,
+    "gain": 0.5,
+    "invert": [],
+    "heartbeat_timeout": 3.0,
+    "ack_timeout": 2.0,
+    "confirm_timeout": 3.0,
+    "command_retries": 3
+  },
+  "admin": {
+    "enabled": true,
+    "host": "192.168.2.2",
+    "port": 7788,
+    "token": "change-me",
+    "timeout": 5.0
   }
 }
